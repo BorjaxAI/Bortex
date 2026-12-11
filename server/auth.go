@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -194,6 +195,24 @@ type sessionClaims struct {
 	jwt.RegisteredClaims
 }
 
+// TenantPrincipal is the tenant identity authenticated for one HTTP request.
+// It is deliberately carried in request context rather than stored on Server:
+// concurrent requests must never be able to overwrite one another's tenant.
+type TenantPrincipal struct {
+	TenantID string
+}
+
+type tenantPrincipalContextKey struct{}
+
+// TenantPrincipalFromContext returns the tenant principal attached by the
+// authentication middleware. The boolean is false for public routes. Legacy
+// sessions on an unconfigured deployment yield a present principal with an
+// empty TenantID for backwards compatibility.
+func TenantPrincipalFromContext(ctx context.Context) (TenantPrincipal, bool) {
+	p, ok := ctx.Value(tenantPrincipalContextKey{}).(TenantPrincipal)
+	return p, ok
+}
+
 // signJWT issues a 7-day HS256 token for user ARTEX at password version 0.
 func signJWT(key []byte) (string, error) {
 	return signJWTVersion(key, 0)
@@ -314,12 +333,8 @@ func (s *Server) tenantAuthorized(r *http.Request) bool {
 	if want == "" {
 		return true
 	}
-	claims, ok := parseSessionJWT(extractToken(r), s.jwtKey)
-	if !ok {
-		return false
-	}
-	got := strings.TrimSpace(claims.TenantID)
-	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+	p, ok := TenantPrincipalFromContext(r.Context())
+	return ok && subtle.ConstantTimeCompare([]byte(p.TenantID), []byte(want)) == 1
 }
 
 // extractToken reads the JWT from Authorization: Bearer only. URLs must never
@@ -408,7 +423,22 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeErr(w, 401, "token is invalid or expired")
 			return
 		}
-		h.ServeHTTP(w, r)
+		// Parse once more to obtain the authenticated tenant claim. This is kept
+		// request-scoped; s.tenantID is only the immutable deployment policy and
+		// is never changed based on an incoming request.
+		claims, ok := parseSessionJWT(tok, s.jwtKey)
+		if !ok {
+			writeErr(w, 401, "token is invalid or expired")
+			return
+		}
+		got := strings.TrimSpace(claims.TenantID)
+		want := strings.TrimSpace(s.tenantID)
+		if want != "" && subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+			writeErr(w, http.StatusForbidden, "tenant claim is missing or does not match this server")
+			return
+		}
+		ctx := context.WithValue(r.Context(), tenantPrincipalContextKey{}, TenantPrincipal{TenantID: got})
+		h.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
