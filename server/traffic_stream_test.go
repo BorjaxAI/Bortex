@@ -6,6 +6,22 @@ import (
 	"testing"
 )
 
+// TestTrafficStreamTwoTenantIsolation is intentionally skipped until the
+// server has a tenant principal contract.  The current authenticated session
+// is the single instance-wide ARTEX account (see sessionClaims/signJWT), and
+// traffic exchanges are not attributed to a principal in the SQLite schema.
+//
+// Once that contract exists, this should create two authenticated principals,
+// record one stream exchange for each, and assert that principal A receives
+// 200 for its exchange but 404 (or the documented concealment status) for
+// principal B's exchange on both /api/traffic/exchange and
+// /api/traffic/stream.  It should also assert that the stream page contains
+// no rows from the foreign exchange, rather than checking only the metadata
+// endpoint.
+func TestTrafficStreamTwoTenantIsolation(t *testing.T) {
+	t.Skip("tenant principal and traffic exchange ownership are not defined yet")
+}
+
 func TestTrafficStreamRoute(t *testing.T) {
 	s, request := ingestServer(t)
 	db := s.m.Traffic().DB()

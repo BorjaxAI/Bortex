@@ -188,6 +188,9 @@ const (
 // the issued-at second cannot leave the older token valid.
 type sessionClaims struct {
 	Pwd int64 `json:"pwd"`
+	// TenantID is populated only when the operator explicitly configures
+	// ARTEX_TENANT_ID. Empty preserves compatibility with legacy tokens.
+	TenantID string `json:"tenant_id,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -198,8 +201,13 @@ func signJWT(key []byte) (string, error) {
 
 // signJWTVersion issues a 7-day HS256 token bound to a password version.
 func signJWTVersion(key []byte, version int64) (string, error) {
+	return signJWTVersionForTenant(key, version, "")
+}
+
+func signJWTVersionForTenant(key []byte, version int64, tenantID string) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
 		Pwd: version,
+		TenantID: tenantID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    jwtIssuer,
 			Audience:  jwt.ClaimStrings{jwtAudience},
@@ -698,7 +706,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	tok, err := signJWTVersion(s.jwtKey, s.pwdVersion.Load())
+	tok, err := signJWTVersionForTenant(s.jwtKey, s.pwdVersion.Load(), s.tenantID)
 	if err != nil {
 		writeErr(w, 500, "token generation failed")
 		return
