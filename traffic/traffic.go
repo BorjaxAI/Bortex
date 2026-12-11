@@ -1432,7 +1432,8 @@ func (t *Traffic) decodedResponse(id string) (head string, body []byte, ok bool)
 	var respHead string
 	var respBody []byte
 	var respBlob sql.NullString
-	if err := t.db.QueryRow(`SELECT resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
+	if err := t.db.QueryRow(`SELECT b.resp_head,b.resp_body,b.resp_blob FROM exchange_bodies b JOIN exchanges e ON e.id=b.id
+		WHERE b.id=? AND e.tenant_id=?`, id, t.TenantID()).
 		Scan(&respHead, &respBody, &respBlob); err != nil {
 		return "", nil, false
 	}
@@ -2642,8 +2643,8 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	if page < 0 {
 		page = 0
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
-	args := []any{}
+	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE tenant_id=?`
+	args := []any{t.TenantID()}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
 		if err != nil {

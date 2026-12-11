@@ -731,10 +731,12 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 // RewriteInfo reports whether rules rewrote an exchange (at least one applied
 // trace line) and which rules did, by id.
 func (t *Traffic) RewriteInfo(id string) (rewritten bool, ruleIDs []int64, err error) {
-	if err := t.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exchange_rewrites r WHERE r.exchange_id=? AND r.outcome='applied')`, id).Scan(&rewritten); err != nil || !rewritten {
+	if err := t.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exchange_rewrites r JOIN exchanges e ON e.id=r.exchange_id
+		WHERE r.exchange_id=? AND e.tenant_id=? AND r.outcome='applied')`, id, t.TenantID()).Scan(&rewritten); err != nil || !rewritten {
 		return false, nil, err
 	}
-	rows, err := t.db.Query(`SELECT DISTINCT rule_id FROM exchange_rewrites WHERE exchange_id=? AND outcome='applied' AND rule_id IS NOT NULL ORDER BY rule_id`, id)
+	rows, err := t.db.Query(`SELECT DISTINCT r.rule_id FROM exchange_rewrites r JOIN exchanges e ON e.id=r.exchange_id
+		WHERE r.exchange_id=? AND e.tenant_id=? AND r.outcome='applied' AND r.rule_id IS NOT NULL ORDER BY r.rule_id`, id, t.TenantID())
 	if err != nil {
 		return false, nil, err
 	}

@@ -628,9 +628,9 @@ func (t *Traffic) insertHARExchange(ex parsedHARExchange) (bool, error) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		ex.id, ex.ts, ex.host, ex.method, ex.urlTemplate, ex.rawURL, ex.status, ex.respCT, len(ex.reqBody), len(ex.respBody))
+	res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,tenant_id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,'')`,
+		ex.id, t.TenantID(), ex.ts, ex.host, ex.method, ex.urlTemplate, ex.rawURL, ex.status, ex.respCT, len(ex.reqBody), len(ex.respBody))
 	if err != nil {
 		return false, fmt.Errorf("writing index: %w", err)
 	}

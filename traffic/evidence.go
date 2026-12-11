@@ -36,7 +36,7 @@ func (t *Traffic) ExchangeExists(ctx context.Context, id string) (bool, error) {
 		return false, errors.New("traffic recording store unavailable")
 	}
 	var one int
-	err := t.db.QueryRowContext(ctx, `SELECT 1 FROM exchanges WHERE id=?`, id).Scan(&one)
+	err := t.db.QueryRowContext(ctx, `SELECT 1 FROM exchanges WHERE id=? AND tenant_id=?`, id, t.TenantID()).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -66,13 +66,15 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) error {
 	e := EvidenceExchange{ID: id}
 	var legacy string
-	if err := t.db.QueryRow(`SELECT ts,url,method,status,content_type,req_len,resp_len,path FROM exchanges WHERE id=?`, id).
+	if err := t.db.QueryRow(`SELECT ts,url,method,status,content_type,req_len,resp_len,path FROM exchanges WHERE id=? AND tenant_id=?`, id, t.TenantID()).
 		Scan(&e.TS, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy); err != nil {
 		return err
 	}
 	var req, resp []byte
 	var reqBlob, respBlob sql.NullString
-	err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
+	err := t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob
+		FROM exchange_bodies b JOIN exchanges e ON e.id=b.id
+		WHERE b.id=? AND e.tenant_id=?`, id, t.TenantID()).
 		Scan(&e.ReqHead, &req, &reqBlob, &e.RespHead, &resp, &respBlob)
 	if errors.Is(err, sql.ErrNoRows) && legacy != "" {
 		if !filepath.IsLocal(legacy) {
@@ -156,7 +158,7 @@ func (t *Traffic) LatestProbeResponse(host, path string, sinceTS int64) (status 
 	if host == "" || path == "" {
 		return 0, 0, "", false, nil
 	}
-	rows, err := t.db.Query(`SELECT id, url, status, resp_len FROM exchanges WHERE lower(host)=? AND ts>=? ORDER BY ts DESC LIMIT 25`, host, sinceTS)
+	rows, err := t.db.Query(`SELECT id, url, status, resp_len FROM exchanges WHERE tenant_id=? AND lower(host)=? AND ts>=? ORDER BY ts DESC LIMIT 25`, t.TenantID(), host, sinceTS)
 	if err != nil {
 		return 0, 0, "", false, err
 	}
@@ -187,7 +189,8 @@ func (t *Traffic) LatestProbeResponse(host, path string, sinceTS int64) (status 
 	}
 	var resp []byte
 	var respBlob sql.NullString
-	err = t.db.QueryRow(`SELECT resp_body, resp_blob FROM exchange_bodies WHERE id=?`, matchID).Scan(&resp, &respBlob)
+	err = t.db.QueryRow(`SELECT b.resp_body, b.resp_blob FROM exchange_bodies b JOIN exchanges e ON e.id=b.id
+		WHERE b.id=? AND e.tenant_id=?`, matchID, t.TenantID()).Scan(&resp, &respBlob)
 	if err != nil {
 		return status, length, "", true, nil
 	}
