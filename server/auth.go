@@ -206,7 +206,7 @@ func signJWTVersion(key []byte, version int64) (string, error) {
 
 func signJWTVersionForTenant(key []byte, version int64, tenantID string) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, sessionClaims{
-		Pwd: version,
+		Pwd:      version,
 		TenantID: tenantID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    jwtIssuer,
@@ -301,6 +301,25 @@ func (s *Server) approver(r *http.Request) string {
 		return ""
 	}
 	return jwtSubject(tok, s.jwtKey)
+}
+
+// tenantAuthorized reports whether the authenticated session belongs to this
+// server's explicit tenant principal. A deployment without ARTEX_TENANT_ID
+// remains backwards compatible and accepts legacy tokens; once a tenant is
+// configured, an absent or different claim is denied. The check is kept at
+// the route boundary because the traffic index predates tenant ownership and
+// cannot distinguish exchanges recorded by different principals.
+func (s *Server) tenantAuthorized(r *http.Request) bool {
+	want := strings.TrimSpace(s.tenantID)
+	if want == "" {
+		return true
+	}
+	claims, ok := parseSessionJWT(extractToken(r), s.jwtKey)
+	if !ok {
+		return false
+	}
+	got := strings.TrimSpace(claims.TenantID)
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 // extractToken reads the JWT from Authorization: Bearer only. URLs must never

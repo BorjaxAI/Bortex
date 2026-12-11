@@ -11,6 +11,7 @@ import (
 // ASSOCIATE (P4.1c). It never creates an HTTP exchanges row.
 type RawUDPDatagram struct {
 	ID            string `json:"id"`
+	TenantID      string `json:"tenant_id"`
 	AssociationID string `json:"association_id"`
 	Protocol      string `json:"protocol"`
 	Host          string `json:"host"`
@@ -69,9 +70,9 @@ func (t *Traffic) RecordRawUDPDatagram(rec RawUDPCapture, previewBytes int) (str
 
 	if _, err := tx.Exec(`
 INSERT INTO raw_udp_datagrams(
-  id, association_id, protocol, host, port, direction, ts, size, preview, blob
-) VALUES(?, ?, 'udp', ?, ?, ?, ?, ?, ?, ?)`,
-		id, strings.TrimSpace(rec.AssociationID),
+  id, tenant_id, association_id, protocol, host, port, direction, ts, size, preview, blob
+) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, t.TenantID(), strings.TrimSpace(rec.AssociationID), "udp",
 		strings.ToLower(strings.TrimSpace(rec.Host)), rec.Port,
 		dir, ts.UnixMilli(), int64(len(rec.Payload)),
 		preview, nullIfEmpty(blobHash),
@@ -100,9 +101,9 @@ func (t *Traffic) GetRawUDPDatagram(id string) (*RawUDPDatagram, error) {
 	var d RawUDPDatagram
 	var blob sql.NullString
 	err := t.db.QueryRow(`
-SELECT id, association_id, protocol, host, port, direction, ts, size, preview, blob
-FROM raw_udp_datagrams WHERE id = ?`, id).Scan(
-		&d.ID, &d.AssociationID, &d.Protocol, &d.Host, &d.Port,
+SELECT id, tenant_id, association_id, protocol, host, port, direction, ts, size, preview, blob
+FROM raw_udp_datagrams WHERE id = ? AND tenant_id=?`, id, t.TenantID()).Scan(
+		&d.ID, &d.TenantID, &d.AssociationID, &d.Protocol, &d.Host, &d.Port,
 		&d.Direction, &d.Timestamp, &d.Size, &d.Preview, &blob,
 	)
 	if err == sql.ErrNoRows {
@@ -121,8 +122,8 @@ func (t *Traffic) ListRawUDPDatagrams(f RawUDPFilter) ([]RawUDPDatagram, int, er
 	if t == nil || t.db == nil {
 		return nil, 0, fmt.Errorf("traffic store unavailable")
 	}
-	var conds []string
-	var args []any
+	conds := []string{"tenant_id = ?"}
+	args := []any{t.TenantID()}
 	if a := strings.TrimSpace(f.AssociationID); a != "" {
 		conds = append(conds, "association_id = ?")
 		args = append(args, a)
@@ -160,7 +161,7 @@ func (t *Traffic) ListRawUDPDatagrams(f RawUDPFilter) ([]RawUDPDatagram, int, er
 
 	qArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := t.db.Query(`
-SELECT id, association_id, protocol, host, port, direction, ts, size, preview, blob
+SELECT id, tenant_id, association_id, protocol, host, port, direction, ts, size, preview, blob
 FROM raw_udp_datagrams`+where+`
 ORDER BY ts DESC, id DESC
 LIMIT ? OFFSET ?`, qArgs...)
@@ -174,7 +175,7 @@ LIMIT ? OFFSET ?`, qArgs...)
 		var d RawUDPDatagram
 		var blob sql.NullString
 		if err := rows.Scan(
-			&d.ID, &d.AssociationID, &d.Protocol, &d.Host, &d.Port,
+			&d.ID, &d.TenantID, &d.AssociationID, &d.Protocol, &d.Host, &d.Port,
 			&d.Direction, &d.Timestamp, &d.Size, &d.Preview, &blob,
 		); err != nil {
 			return nil, 0, err
@@ -191,8 +192,8 @@ func (t *Traffic) CountRawUDPDatagrams(assocID, host string) (int, error) {
 	if t == nil || t.db == nil {
 		return 0, fmt.Errorf("traffic store unavailable")
 	}
-	var conds []string
-	var args []any
+	conds := []string{"tenant_id = ?"}
+	args := []any{t.TenantID()}
 	if a := strings.TrimSpace(assocID); a != "" {
 		conds = append(conds, "association_id = ?")
 		args = append(args, a)

@@ -507,7 +507,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// The platform's own endpoints need no target approval.
 	m.interceptor.SetDerivedExemptions(m.targetGateEndpoints)
 	if proxyAddr != "" {
-		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
+		tr, err := traffic.OpenForTenant(filepath.Join(dir, "traffic"), proxyAddr, strings.TrimSpace(os.Getenv("ARTEX_TENANT_ID")))
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {

@@ -3,6 +3,8 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +22,51 @@ import (
 // endpoint.
 func TestTrafficStreamTwoTenantIsolation(t *testing.T) {
 	t.Skip("tenant principal and traffic exchange ownership are not defined yet")
+}
+
+func TestTrafficStreamTenantAuthorization(t *testing.T) {
+	s, _ := ingestServer(t)
+	s.tenantID = "tenant-a"
+	db := s.m.Traffic().DB()
+	if _, err := db.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES('tenant-stream',1,'ws.example.com','GET','/ws','wss://ws.example.com/ws',101,'websocket',0,0,'')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head) VALUES('tenant-stream','GET /ws HTTP/1.1\n','HTTP/1.1 101 Switching Protocols\n')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload) VALUES('tenant-stream',1,1,'c2s',1,4,'test')`); err != nil {
+		t.Fatal(err)
+	}
+
+	tokens := make(map[string]string, 3)
+	for _, tenant := range []string{"tenant-a", "tenant-b", ""} {
+		tok, err := signJWTVersionForTenant(s.jwtKey, 0, tenant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens[tenant] = tok
+	}
+	request := func(token, path string) int {
+		r := httptest.NewRequest("GET", path, strings.NewReader(""))
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, path := range []string{
+		"/api/traffic/exchange?id=tenant-stream",
+		"/api/traffic/stream?exchange=tenant-stream",
+	} {
+		if got := request(tokens["tenant-a"], path); got != 200 {
+			t.Errorf("tenant A GET %s = %d, want 200", path, got)
+		}
+		for _, tenant := range []string{"tenant-b", ""} {
+			if got := request(tokens[tenant], path); got != 404 {
+				t.Errorf("tenant %q GET %s = %d, want 404", tenant, path, got)
+			}
+		}
+	}
 }
 
 func TestTrafficStreamRoute(t *testing.T) {

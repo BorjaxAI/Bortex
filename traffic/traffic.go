@@ -43,6 +43,7 @@ import (
 const indexSchema = `
 CREATE TABLE IF NOT EXISTS exchanges (
   id           TEXT PRIMARY KEY,
+  tenant_id    TEXT NOT NULL DEFAULT 'default',
   ts           INTEGER,
   host         TEXT,
   method       TEXT,
@@ -82,6 +83,7 @@ CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
 -- WebSocket messages and SSE events of a stream exchange, in arrival order.
 CREATE TABLE IF NOT EXISTS stream_messages (
   exchange_id  TEXT NOT NULL,
+  tenant_id    TEXT NOT NULL DEFAULT 'default',
   seq          INTEGER NOT NULL,
   ts           INTEGER NOT NULL,            -- unix seconds, like exchanges.ts
   direction    TEXT NOT NULL,               -- 'c2s' | 's2c' | 'meta'
@@ -126,6 +128,7 @@ CREATE TABLE IF NOT EXISTS exchange_rewrites (
 -- register their hashes in blob_refs under the stream's tcp-* id.
 CREATE TABLE IF NOT EXISTS raw_tcp_streams (
   id          TEXT PRIMARY KEY,
+  tenant_id   TEXT NOT NULL DEFAULT 'default',
   protocol    TEXT NOT NULL DEFAULT 'tcp',
   host        TEXT NOT NULL,
   port        INTEGER NOT NULL,
@@ -151,6 +154,7 @@ CREATE INDEX IF NOT EXISTS idx_raw_tcp_started ON raw_tcp_streams(started_at DES
 -- the datagram's udp-* id.
 CREATE TABLE IF NOT EXISTS raw_udp_datagrams (
   id             TEXT PRIMARY KEY,
+  tenant_id      TEXT NOT NULL DEFAULT 'default',
   association_id TEXT NOT NULL,
   protocol       TEXT NOT NULL DEFAULT 'udp',
   host           TEXT NOT NULL,
@@ -238,12 +242,15 @@ const TrafficGetDescription = "Fetch the raw request/response of one captured tr
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
-	proxy *mproxy.Proxy
+	dir  string
+	addr string
+	db   *sql.DB
+	// tenantID owns all records written by this recorder. "default" preserves
+	// the historical single-tenant deployment behavior.
+	tenantID string
+	wmu      sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	seq      atomic.Int64
+	proxy    *mproxy.Proxy
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
@@ -301,6 +308,16 @@ type Traffic struct {
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
 func Open(dir, addr string) (*Traffic, error) {
+	return openForTenant(dir, addr, "default")
+}
+
+// OpenForTenant opens a recorder whose records belong to tenantID. Existing
+// callers should use Open; it keeps the legacy single-tenant "default" owner.
+func OpenForTenant(dir, addr, tenantID string) (*Traffic, error) {
+	return openForTenant(dir, addr, tenantID)
+}
+
+func openForTenant(dir, addr, tenantID string) (*Traffic, error) {
 	// A symlinked dir or _ca, or a symlinked or hard-linked CA file, would lead
 	// the writes below and go-mitmproxy's own out of dir: refuse it before anything
 	// is created (cakey_unix.go).
@@ -333,7 +350,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), snaps: newSnapTable()}
+	t := &Traffic{dir: dir, addr: addr, db: db, tenantID: normalizeTenantID(tenantID), closed: make(chan struct{}), snaps: newSnapTable()}
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -448,6 +465,9 @@ func (t *Traffic) initIndex() error {
 	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
 		return err
 	}
+	if err := ensureTenantColumns(ctx, conn); err != nil {
+		return err
+	}
 	if err := ensureExchangeRewritesHookColumns(ctx, conn); err != nil {
 		return err
 	}
@@ -459,6 +479,64 @@ func (t *Traffic) initIndex() error {
 		return err
 	}
 	t.fts = true
+	return nil
+}
+
+func normalizeTenantID(id string) string {
+	if id = strings.TrimSpace(id); id != "" {
+		return id
+	}
+	return "default"
+}
+
+// SetTenantID changes the owner used by subsequent writes and reads. Call it
+// before serving requests; it is intentionally not a per-request mutable
+// authorization mechanism.
+func (t *Traffic) SetTenantID(id string) {
+	if t != nil {
+		t.tenantID = normalizeTenantID(id)
+	}
+}
+func (t *Traffic) TenantID() string {
+	if t == nil {
+		return "default"
+	}
+	return normalizeTenantID(t.tenantID)
+}
+
+// ensureTenantColumns upgrades indexes created by pre-tenancy versions. SQLite
+// fills existing rows with the DEFAULT, so old single-tenant captures remain
+// readable and are owned by the compatibility tenant.
+func ensureTenantColumns(ctx context.Context, conn *sql.Conn) error {
+	for _, table := range []string{"exchanges", "stream_messages", "raw_tcp_streams", "raw_udp_datagrams"} {
+		rows, err := conn.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+		if err != nil {
+			return err
+		}
+		found := false
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notnull int
+			var dflt any
+			var pk int
+			if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+				rows.Close()
+				return err
+			}
+			if name == "tenant_id" {
+				found = true
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if !found {
+			if _, err := conn.ExecContext(ctx, `ALTER TABLE `+table+` ADD COLUMN tenant_id TEXT NOT NULL DEFAULT 'default'`); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -816,9 +894,9 @@ func (t *Traffic) writeViews(rq requestView, rs responseView, lines []rewrite.Tr
 	}
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
-		id, now.Unix(), host, method, tmpl, url, rs.status, ct,
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,tenant_id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,'')`,
+		id, t.TenantID(), now.Unix(), host, method, tmpl, url, rs.status, ct,
 		len(rq.body), len(rs.body))
 	if err != nil {
 		fail("writing index", err)
@@ -1266,10 +1344,10 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	if size <= 0 || size > 500 {
 		size = 100
 	}
-	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + ` FROM exchanges`
-	args := []any{}
+	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,` + rewrittenExistsSQL + ` FROM exchanges WHERE tenant_id=?`
+	args := []any{t.TenantID()}
 	if host != "" {
-		q += ` WHERE host=?`
+		q += ` AND host=?`
 		args = append(args, host)
 	}
 	q += ` ORDER BY ts DESC LIMIT ? OFFSET ?`
@@ -1306,8 +1384,8 @@ func (t *Traffic) ResponseContaining(lines []string, fromTS, toTS int64) (id str
 			return "", false, nil
 		}
 		rows, qerr := t.db.Query(`SELECT id FROM exchanges
-WHERE ts>=? AND ts<=? AND `+cond+`
-ORDER BY ts DESC LIMIT 8`, fromTS, toTS, arg)
+WHERE tenant_id=? AND ts>=? AND ts<=? AND `+cond+`
+		ORDER BY ts DESC LIMIT 8`, t.TenantID(), fromTS, toTS, arg)
 		if qerr != nil {
 			return "", false, qerr
 		}
@@ -1477,6 +1555,7 @@ func (t *Traffic) pageWhere(f PageQuery) (where string, args []any) {
 		where += cond
 		args = append(args, vs...)
 	}
+	add("tenant_id=?", t.TenantID())
 	if h := strings.TrimSpace(f.Host); h != "" {
 		add("host LIKE ?", "%"+h+"%")
 	}
@@ -1585,7 +1664,7 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 // when it was captured.
 func (t *Traffic) Meta(id string) (ExchangeMeta, error) {
 	var m ExchangeMeta
-	err := t.db.QueryRow(`SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,`+rewrittenExistsSQL+` FROM exchanges WHERE id=?`, id).
+	err := t.db.QueryRow(`SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path,`+rewrittenExistsSQL+` FROM exchanges WHERE id=? AND tenant_id=?`, id, t.TenantID()).
 		Scan(&m.ID, &m.TS, &m.Host, &m.Method, &m.URLTemplate, &m.URL, &m.Status, &m.ContentType, &m.RespLen, &m.Path, &m.Rewritten)
 	if err != nil {
 		return ExchangeMeta{}, err
@@ -1603,7 +1682,7 @@ func (t *Traffic) Get(id string) (req, resp string, err error) {
 	var reqBlob, respBlob sql.NullString
 	var reqLen, respLen int
 	err = t.db.QueryRow(`SELECT b.req_head,b.req_body,b.req_blob,b.resp_head,b.resp_body,b.resp_blob,e.req_len,e.resp_len
-FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
+	FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=? AND e.tenant_id=?`, id, t.TenantID()).
 		Scan(&reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob, &reqLen, &respLen)
 	if err == nil {
 		return assembleRaw(reqHead, reqBody, reqBlob, reqLen), assembleRaw(respHead, respBody, respBlob, respLen), nil
@@ -1613,7 +1692,7 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	}
 
 	var rel string
-	if err = t.db.QueryRow(`SELECT path FROM exchanges WHERE id=?`, id).Scan(&rel); err != nil {
+	if err = t.db.QueryRow(`SELECT path FROM exchanges WHERE id=? AND tenant_id=?`, id, t.TenantID()).Scan(&rel); err != nil {
 		return "", "", err
 	}
 	if strings.TrimSpace(rel) == "" {
@@ -1647,7 +1726,7 @@ type HostCount struct {
 // Hosts returns distinct recorded hosts with exchange counts, most recent
 // activity first — powers the page's target picker.
 func (t *Traffic) Hosts() ([]HostCount, error) {
-	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
+	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges WHERE tenant_id=? GROUP BY host ORDER BY last DESC`, t.TenantID())
 	if err != nil {
 		return nil, err
 	}
@@ -1667,7 +1746,7 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 // Count returns total recorded exchanges.
 func (t *Traffic) Count() (int, error) {
 	var n int
-	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
+	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges WHERE tenant_id=?`, t.TenantID()).Scan(&n)
 	return n, err
 }
 

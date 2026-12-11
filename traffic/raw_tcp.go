@@ -16,6 +16,7 @@ import (
 // listener. It never creates an HTTP exchanges row.
 type RawTCPStream struct {
 	ID         string `json:"id"`
+	TenantID   string `json:"tenant_id"`
 	Protocol   string `json:"protocol"`
 	Host       string `json:"host"`
 	Port       int    `json:"port"`
@@ -153,10 +154,10 @@ func (t *Traffic) RecordRawTCPStream(rec RawTCPCapture, previewBytes int) (strin
 
 	if _, err := tx.Exec(`
 INSERT INTO raw_tcp_streams(
-  id, protocol, host, port, started_at, ended_at, duration_ms,
+  id, tenant_id, protocol, host, port, started_at, ended_at, duration_ms,
   c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob
-) VALUES(?, 'tcp', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, strings.ToLower(strings.TrimSpace(rec.Host)), rec.Port,
+) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, t.TenantID(), "tcp", strings.ToLower(strings.TrimSpace(rec.Host)), rec.Port,
 		started.UnixMilli(), ended.UnixMilli(), durMs,
 		rec.C2SBytes, rec.S2CBytes, trunc,
 		c2sPrev, nullIfEmpty(c2sBlob), s2cPrev, nullIfEmpty(s2cBlob),
@@ -189,10 +190,10 @@ func (t *Traffic) GetRawTCPStream(id string) (*RawTCPStream, error) {
 	var trunc int
 	var c2sBlob, s2cBlob sql.NullString
 	err := t.db.QueryRow(`
-SELECT id, protocol, host, port, started_at, ended_at, duration_ms,
+SELECT id, tenant_id, protocol, host, port, started_at, ended_at, duration_ms,
        c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob
-FROM raw_tcp_streams WHERE id = ?`, id).Scan(
-		&s.ID, &s.Protocol, &s.Host, &s.Port, &s.StartedAt, &s.EndedAt, &s.DurationMs,
+FROM raw_tcp_streams WHERE id = ? AND tenant_id=?`, id, t.TenantID()).Scan(
+		&s.ID, &s.TenantID, &s.Protocol, &s.Host, &s.Port, &s.StartedAt, &s.EndedAt, &s.DurationMs,
 		&s.C2SBytes, &s.S2CBytes, &trunc, &s.C2SPreview, &c2sBlob, &s.S2CPreview, &s2cBlob,
 	)
 	if err == sql.ErrNoRows {
@@ -213,8 +214,8 @@ func (t *Traffic) ListRawTCPStreams(f RawTCPFilter) ([]RawTCPStream, int, error)
 	if t == nil || t.db == nil {
 		return nil, 0, fmt.Errorf("traffic store unavailable")
 	}
-	var conds []string
-	var args []any
+	conds := []string{"tenant_id = ?"}
+	args := []any{t.TenantID()}
 	if h := strings.ToLower(strings.TrimSpace(f.Host)); h != "" {
 		conds = append(conds, "host = ?")
 		args = append(args, h)
@@ -244,7 +245,7 @@ func (t *Traffic) ListRawTCPStreams(f RawTCPFilter) ([]RawTCPStream, int, error)
 
 	qArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := t.db.Query(`
-SELECT id, protocol, host, port, started_at, ended_at, duration_ms,
+SELECT id, tenant_id, protocol, host, port, started_at, ended_at, duration_ms,
        c2s_bytes, s2c_bytes, truncated, c2s_preview, c2s_blob, s2c_preview, s2c_blob
 FROM raw_tcp_streams`+where+`
 ORDER BY started_at DESC, id DESC
@@ -260,7 +261,7 @@ LIMIT ? OFFSET ?`, qArgs...)
 		var trunc int
 		var c2sBlob, s2cBlob sql.NullString
 		if err := rows.Scan(
-			&s.ID, &s.Protocol, &s.Host, &s.Port, &s.StartedAt, &s.EndedAt, &s.DurationMs,
+			&s.ID, &s.TenantID, &s.Protocol, &s.Host, &s.Port, &s.StartedAt, &s.EndedAt, &s.DurationMs,
 			&s.C2SBytes, &s.S2CBytes, &trunc, &s.C2SPreview, &c2sBlob, &s.S2CPreview, &s2cBlob,
 		); err != nil {
 			return nil, 0, err
@@ -282,9 +283,9 @@ func (t *Traffic) CountRawTCPStreams(host string) (int, error) {
 	var n int
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "" {
-		err := t.db.QueryRow(`SELECT COUNT(*) FROM raw_tcp_streams`).Scan(&n)
+		err := t.db.QueryRow(`SELECT COUNT(*) FROM raw_tcp_streams WHERE tenant_id=?`, t.TenantID()).Scan(&n)
 		return n, err
 	}
-	err := t.db.QueryRow(`SELECT COUNT(*) FROM raw_tcp_streams WHERE host = ?`, h).Scan(&n)
+	err := t.db.QueryRow(`SELECT COUNT(*) FROM raw_tcp_streams WHERE tenant_id=? AND host = ?`, t.TenantID(), h).Scan(&n)
 	return n, err
 }

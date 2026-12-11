@@ -331,8 +331,8 @@ func (t *Traffic) recordStreamStart(rq requestView, rs responseView, kind string
 	if _, err := tx.Exec(`DELETE FROM exchange_rewrites WHERE exchange_id=?`, id); err != nil {
 		return "", &recordError{"clearing rewrite trace", err}
 	}
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, id, now.Unix(), host, method, tmpl, display, status, ct, len(rq.body), 0)
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,tenant_id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,'')`, id, t.TenantID(), now.Unix(), host, method, tmpl, display, status, ct, len(rq.body), 0)
 	if err != nil {
 		return "", &recordError{"writing index", err}
 	}
@@ -433,8 +433,8 @@ func (t *Traffic) persistStream(st *streamState, rows []streamRow) {
 		if inline == nil {
 			inline = []byte{}
 		}
-		if _, err := tx.Exec(`INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, st.id, p.seq, p.ts, p.direction, p.kind, p.event, p.eventID, p.retry, p.size,
+		if _, err := tx.Exec(`INSERT INTO stream_messages(exchange_id,tenant_id,seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, st.id, t.TenantID(), p.seq, p.ts, p.direction, p.kind, p.event, p.eventID, p.retry, p.size,
 			inline, nullIfEmpty(p.body.hash), boolInt(p.truncated)); err != nil {
 			slog.Error("[traffic] failed to record stream message", "seq", p.seq, "exchange_id", st.id, "err", err)
 			return
@@ -447,8 +447,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, st.id, p.seq, p.ts, p.direction, p.kind, p.eve
 		}
 	}
 	if meta != nil {
-		if _, err := tx.Exec(`INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,size,payload)
-VALUES(?,?,?,'meta',0,?,?)`, st.id, metaSeq, time.Now().Unix(), len(meta), meta); err != nil {
+		if _, err := tx.Exec(`INSERT INTO stream_messages(exchange_id,tenant_id,seq,ts,direction,kind,size,payload)
+VALUES(?,?,?,?,?,?,?,?)`, st.id, t.TenantID(), metaSeq, time.Now().Unix(), "meta", 0, len(meta), meta); err != nil {
 			slog.Error("[traffic] failed to record stream limit marker", "exchange_id", st.id, "err", err)
 			return
 		}
@@ -492,7 +492,7 @@ func (t *Traffic) finishStream(st *streamState) {
 	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	if _, err := t.db.Exec(`UPDATE exchanges SET req_len=?, resp_len=? WHERE id=?`, st.reqBytes, st.respBytes, st.id); err != nil {
+	if _, err := t.db.Exec(`UPDATE exchanges SET req_len=?, resp_len=? WHERE id=? AND tenant_id=?`, st.reqBytes, st.respBytes, st.id, t.TenantID()); err != nil {
 		slog.Error("[traffic] failed to record stream sizes", "exchange_id", st.id, "err", err)
 	}
 	if st.dropped {
@@ -586,13 +586,13 @@ func (t *Traffic) StreamMessagePageByDirection(exchangeID, direction string, off
 		offset = 0
 	}
 	var page StreamMessagePage
-	args := append([]any{exchangeID}, dirArgs...)
+	args := append([]any{exchangeID, t.TenantID()}, dirArgs...)
 	if err := t.db.QueryRow(`SELECT COUNT(*), COUNT(CASE WHEN direction <> 'meta' THEN 1 END)
-FROM stream_messages WHERE exchange_id=?`+cond, args...).Scan(&page.Total, &page.MessageTotal); err != nil {
+FROM stream_messages WHERE exchange_id=? AND tenant_id=?`+cond, args...).Scan(&page.Total, &page.MessageTotal); err != nil {
 		return StreamMessagePage{}, err
 	}
 	rows, err := t.db.Query(`SELECT seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated
-FROM stream_messages WHERE exchange_id=?`+cond+` ORDER BY seq LIMIT ? OFFSET ?`, append(args, limit, offset)...)
+FROM stream_messages WHERE exchange_id=? AND tenant_id=?`+cond+` ORDER BY seq LIMIT ? OFFSET ?`, append(append([]any{}, args...), limit, offset)...)
 	if err != nil {
 		return StreamMessagePage{}, err
 	}
@@ -637,7 +637,7 @@ FROM stream_messages WHERE exchange_id=?`+cond+` ORDER BY seq LIMIT ? OFFSET ?`,
 // is a WebSocket or SSE exchange ("" for an ordinary exchange).
 func (t *Traffic) StreamInfo(exchangeID string) (count int, kind string, err error) {
 	var ct sql.NullString
-	err = t.db.QueryRow(`SELECT content_type FROM exchanges WHERE id=?`, exchangeID).Scan(&ct)
+	err = t.db.QueryRow(`SELECT content_type FROM exchanges WHERE id=? AND tenant_id=?`, exchangeID, t.TenantID()).Scan(&ct)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, "", err
 	}
@@ -647,7 +647,7 @@ func (t *Traffic) StreamInfo(exchangeID string) (count int, kind string, err err
 	case strings.Contains(c, "text/event-stream"):
 		kind = "sse"
 	}
-	if err := t.db.QueryRow(`SELECT COUNT(*) FROM stream_messages WHERE exchange_id=?`, exchangeID).Scan(&count); err != nil {
+	if err := t.db.QueryRow(`SELECT COUNT(*) FROM stream_messages WHERE exchange_id=? AND tenant_id=?`, exchangeID, t.TenantID()).Scan(&count); err != nil {
 		return 0, "", err
 	}
 	return count, kind, nil

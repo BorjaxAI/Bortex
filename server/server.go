@@ -3896,6 +3896,11 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "traffic disabled")
 		return
 	}
+	if !s.tenantAuthorized(r) {
+		// Conceal the existence of traffic belonging to another tenant.
+		writeErr(w, 404, "exchange not found")
+		return
+	}
 	id := r.URL.Query().Get("id")
 	if id == "" {
 		writeErr(w, 400, "missing id")
@@ -3932,6 +3937,12 @@ func (s *Server) getTrafficStream(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
 		writeErr(w, 404, "traffic disabled")
+		return
+	}
+	if !s.tenantAuthorized(r) {
+		// Match the exchange endpoint's concealment policy. In particular, do
+		// not return an empty page that could disclose a valid exchange id.
+		writeErr(w, 404, "exchange not found")
 		return
 	}
 	q := r.URL.Query()
